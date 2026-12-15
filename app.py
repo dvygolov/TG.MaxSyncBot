@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import mimetypes
 import os
@@ -981,14 +982,55 @@ class BridgeService:
             raise RuntimeError(f"MAX upload init response has no url: {init_data}")
 
         files = {"data": (file_name, file_bytes, mime_type)}
-        upload_resp = await self.http.post(upload_url, files=files)
-        upload_resp.raise_for_status()
+        transient_statuses = {429, 500, 502, 503, 504}
+        max_attempts = 4
 
-        upload_data = upload_resp.json()
+        for attempt in range(max_attempts):
+            try:
+                upload_resp = await self.http.post(upload_url, files=files)
+            except httpx.TransportError:
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
+
+            if upload_resp.status_code in transient_statuses and attempt < max_attempts - 1:
+                await asyncio.sleep(2.0 * (attempt + 1))
+                continue
+
+            upload_resp.raise_for_status()
+            break
+
+        upload_data = self.parse_upload_response(upload_resp, init_data)
         token = upload_data.get("token") or init_data.get("token")
         if token and "token" not in upload_data:
             upload_data["token"] = token
         return upload_data
+
+    @staticmethod
+    def parse_upload_response(response: httpx.Response, init_data: dict[str, Any]) -> dict[str, Any]:
+        """MAX CDN (okcdn upload.do) may answer with non-JSON body on success.
+
+        Observed: HTTP 200 with `<retval>1</retval>` or empty body instead of a JSON
+        payload. In that case the upload succeeded and the attachment token comes from
+        the `/uploads` init response.
+        """
+        body = (response.content or b"").decode("utf-8", errors="replace").strip()
+        if body:
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                return parsed
+
+        token = init_data.get("token")
+        if not token:
+            raise RuntimeError(
+                f"MAX upload failed: unexpected response {response.status_code} "
+                f"body={body[:200]!r} and no token in init response"
+            )
+        return {"token": token}
 
     async def send_to_max(
         self, text: str, attachments: list[dict[str, Any]], reply_to_mid: str | None = None
